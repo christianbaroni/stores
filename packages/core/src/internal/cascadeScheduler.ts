@@ -34,7 +34,7 @@ let flushIndex = 0;
 const waves: (Set<ScheduledDerivation> | undefined)[] = [];
 let depth = 0;
 
-// ============ Public API ===================================================== //
+// ============ Internal API =================================================== //
 
 export function isCascadeActive(): boolean {
   return phase !== Phase.Idle;
@@ -45,6 +45,7 @@ export function isCascadeActive(): boolean {
  */
 export function notifyAfterCascade<State>(notify: (previous: State) => void, previous: State): void {
   if (phase === Phase.Idle) return notify(previous);
+
   if (phase === Phase.Pending) {
     flushCascade();
     notify(previous);
@@ -83,19 +84,17 @@ export function settleCascadeDerivations(): void {
 
   let resume: Phase = phase;
   const start = depth;
+  let level = start;
   phase = Phase.Deriving;
 
   try {
-    for (let level = start; level < waves.length; level++) {
+    for (; level < waves.length; level++) {
       const wave = waves[level];
       if (!wave) continue;
 
       depth = level + 1;
-      try {
-        for (const task of wave) task.run();
-      } finally {
-        waves[level] = undefined;
-      }
+      for (const task of wave) if (task.dequeue(level)) task.run();
+      waves[level] = undefined;
     }
 
     waves.length = start;
@@ -103,7 +102,8 @@ export function settleCascadeDerivations(): void {
     if (resume === Phase.Pending) {
       clearQueues();
       resume = Phase.Idle;
-    }
+    } else discardWave(level);
+
     throw error;
   } finally {
     depth = start;
@@ -141,20 +141,24 @@ export class ScheduledDerivation {
   constructor(readonly run: Task) {}
 
   schedule(): void {
+    if (this.level >= depth) return;
     activateCascade();
-
-    if (this.level !== depth) {
-      const previous = waves[this.level];
-      if (this.level > depth && previous?.has(this)) return;
-      previous?.delete(this);
-      this.level = depth;
-    }
-
+    this.level = depth;
     (waves[depth] ??= new Set()).add(this);
   }
 
+  /** Claims the task only if it still belongs to this wave. */
+  dequeue(level: number): boolean {
+    if (this.level !== level) return false;
+    this.level = -1;
+    return true;
+  }
+
   cancel(): void {
-    waves[this.level]?.delete(this);
+    const level = this.level;
+    this.level = -1;
+    if (level < depth) return;
+    waves[level]?.delete(this);
   }
 }
 
@@ -208,7 +212,15 @@ function clearQueues(): void {
   flushTask = undefined;
   flushQueue = undefined;
   flushIndex = 0;
+  for (let level = 0; level < waves.length; level++) discardWave(level);
   waves.length = 0;
+}
+
+function discardWave(level: number): void {
+  const wave = waves[level];
+  if (!wave) return;
+  for (const task of wave) task.dequeue(level);
+  waves[level] = undefined;
 }
 
 function hasPendingWork(): boolean {

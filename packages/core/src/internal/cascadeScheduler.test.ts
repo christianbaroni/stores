@@ -1,4 +1,4 @@
-import { activateCascade, joinCascade, ScheduledDerivation, settleCascadeDerivations } from './cascadeScheduler';
+import { activateCascade, joinCascade, notifyAfterCascade, ScheduledDerivation, settleCascadeDerivations } from './cascadeScheduler';
 
 describe('cascadeScheduler', () => {
   it('runs deferred tasks in insertion order after queue promotion', async () => {
@@ -76,9 +76,49 @@ describe('cascadeScheduler', () => {
     expect(events).toEqual(['first', 'third', 'second']);
   });
 
-  it('can reschedule a sibling after its wave throws', () => {
+  it('appends a canceled task after its peers when scheduled again', () => {
+    const events: string[] = [];
+    const first = new ScheduledDerivation(() => events.push('first'));
+    const second = new ScheduledDerivation(() => events.push('second'));
+
+    first.schedule();
+    second.schedule();
+    first.cancel();
+    first.schedule();
+    first.schedule();
+    settleCascadeDerivations();
+
+    expect(events).toEqual(['second', 'first']);
+  });
+
+  it('keeps deeper work pending when a nested drain fails', () => {
+    const events: string[] = [];
+    const deep = new ScheduledDerivation(() => events.push('deep'));
+    const sibling = new ScheduledDerivation(() => events.push('sibling'));
+    const failed = new ScheduledDerivation(() => {
+      deep.schedule();
+      throw new Error('nested failure');
+    });
+    const outer = new ScheduledDerivation(() => {
+      failed.schedule();
+      sibling.schedule();
+      expect(() => notifyAfterCascade(() => undefined, undefined)).toThrow('nested failure');
+
+      deep.schedule();
+      sibling.schedule();
+    });
+
+    outer.schedule();
+    settleCascadeDerivations();
+
+    expect(events).toEqual(['sibling', 'deep']);
+  });
+
+  it('can reschedule discarded work after a top-level wave throws', () => {
     const error = new Error('failed derivation');
+    const deeper = new ScheduledDerivation(vi.fn());
     const first = new ScheduledDerivation(() => {
+      deeper.schedule();
       throw error;
     });
     const run = vi.fn();
@@ -90,7 +130,9 @@ describe('cascadeScheduler', () => {
     expect(run).not.toHaveBeenCalled();
 
     sibling.schedule();
+    deeper.schedule();
     settleCascadeDerivations();
     expect(run).toHaveBeenCalledTimes(1);
+    expect(deeper.run).toHaveBeenCalledTimes(1);
   });
 });
